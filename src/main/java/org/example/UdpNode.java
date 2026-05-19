@@ -36,6 +36,10 @@ public class UdpNode {
      */
     static final int BROADCAST_PORT = 9000;
 
+    static final boolean ENABLE_BROADCAST_DISCOVERY = false;
+
+    static final int DEFAULT_CHAT_TTL = 5;
+
     /*
      * HEARTBEAT_INTERVAL_MS ist der Abstand in Millisekunden,
      * in dem jeder Knoten ein Lebenszeichen ins Netz schickt.
@@ -112,10 +116,10 @@ public class UdpNode {
      */
     public static void main(String[] args) throws Exception {
 
-        // Prüft, ob genau zwei Argumente übergeben wurden.
-        if (args.length != 2) {
-            System.out.println("Benutzung: java org.example.UdpNode <name> <port>");
-            System.out.println("Beispiel:  java org.example.UdpNode alice 9001");
+        // Prüft, ob mindestens Name und Port übergeben wurden.
+        if (args.length < 2) {
+            System.out.println("Benutzung: java org.example.UdpNode <name> <port> [neighborName@ip:port]...");
+            System.out.println("Beispiel:  java org.example.UdpNode alice 9001 bob@127.0.0.1:9002");
             return;
         }
 
@@ -168,6 +172,16 @@ public class UdpNode {
          */
         Map<String, Long> lastSeen = new ConcurrentHashMap<>();
 
+        for (int i = 2; i < args.length; i++) {
+            Peer neighbor = parsePeer(args[i]);
+            if (neighbor.name.equals(ownName)) {
+                System.out.println("Eigener Node wird nicht als Nachbar eingetragen: " + args[i]);
+                continue;
+            }
+            peers.put(neighbor.name, neighbor);
+            lastSeen.put(neighbor.name, System.currentTimeMillis());
+        }
+
         /*
          * Öffnet den eigenen UDP-Socket auf dem angegebenen Port.
          *
@@ -208,16 +222,21 @@ public class UdpNode {
          * im selben Subnetz weiter.
          * Kein Teilnehmer muss vorher bekannt sein.
          */
-        String helloMsg = "HELLO|" + ownName + "|" + ownIP + "|" + ownPort;
-        byte[] helloData = helloMsg.getBytes(StandardCharsets.UTF_8);
-        DatagramPacket helloPacket = new DatagramPacket(
-                helloData,
-                helloData.length,
-                InetAddress.getByName("255.255.255.255"),
-                BROADCAST_PORT
-        );
-        socket.send(helloPacket);
-        System.out.println("Broadcast gesendet: " + helloMsg);
+        if (ENABLE_BROADCAST_DISCOVERY) {
+            String helloMsg = "HELLO|" + ownName + "|" + ownIP + "|" + ownPort;
+            byte[] helloData = helloMsg.getBytes(StandardCharsets.UTF_8);
+            DatagramPacket helloPacket = new DatagramPacket(
+                    helloData,
+                    helloData.length,
+                    InetAddress.getByName("255.255.255.255"),
+                    BROADCAST_PORT
+            );
+            socket.send(helloPacket);
+            System.out.println("Broadcast gesendet: " + helloMsg);
+        } else {
+            System.out.println("Broadcast-Discovery ist deaktiviert. Direkte Nachbarn kommen aus den Startargumenten.");
+            printPeers(peers);
+        }
 
         /*
          * Empfangs-Thread für Unicast-Nachrichten.
@@ -307,8 +326,9 @@ public class UdpNode {
          * Dieser Thread wird automatisch beendet, wenn das Hauptprogramm endet.
          * Wir müssen ihn nicht explizit stoppen.
          */
-        Thread broadcastReceiver = new Thread(() -> {
-            try {
+        if (ENABLE_BROADCAST_DISCOVERY) {
+            Thread broadcastReceiver = new Thread(() -> {
+                try {
 
                 /*
                  * Öffnet einen zweiten Socket, der auf dem Broadcast-Port lauscht.
@@ -316,37 +336,38 @@ public class UdpNode {
                  * Dieser Socket wird nur zum Empfangen genutzt.
                  * Gesendet wird immer über den Haupt-Socket oben.
                  */
-                DatagramSocket bcastSocket = new DatagramSocket(null); // noch nicht binden
-                bcastSocket.setReuseAddress(true);                     // mehrere Prozesse erlauben
-                bcastSocket.bind(new InetSocketAddress(BROADCAST_PORT));
+                    DatagramSocket bcastSocket = new DatagramSocket(null); // noch nicht binden
+                    bcastSocket.setReuseAddress(true);                     // mehrere Prozesse erlauben
+                    bcastSocket.bind(new InetSocketAddress(BROADCAST_PORT));
 
-                byte[] buffer = new byte[2048];
+                    byte[] buffer = new byte[2048];
 
-                while (true) {
-                    DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
-                    bcastSocket.receive(packet);
+                    while (true) {
+                        DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
+                        bcastSocket.receive(packet);
 
-                    String message = new String(
-                            packet.getData(),
-                            0,
-                            packet.getLength(),
-                            StandardCharsets.UTF_8
-                    );
+                        String message = new String(
+                                packet.getData(),
+                                0,
+                                packet.getLength(),
+                                StandardCharsets.UTF_8
+                        );
 
-                    handleIncomingMessage(
-                            message, ownName, ownIP, ownPort,
-                            packet, peers, lastSeen, seenMessages, socket
-                    );
+                        handleIncomingMessage(
+                                message, ownName, ownIP, ownPort,
+                                packet, peers, lastSeen, seenMessages, socket
+                        );
 
-                    //System.out.print("> ");
+                        //System.out.print("> ");
+                    }
+
+                } catch (Exception e) {
+                    e.printStackTrace();
                 }
-
-            } catch (Exception e) {
-                e.printStackTrace();
-            }
-        });
-        broadcastReceiver.setDaemon(true);
-        broadcastReceiver.start();
+            });
+            broadcastReceiver.setDaemon(true);
+            broadcastReceiver.start();
+        }
 
         /*
          * Heartbeat-Thread.
@@ -365,36 +386,38 @@ public class UdpNode {
          * Bleibt der Heartbeat aus, gilt der Knoten nach PEER_TIMEOUT_MS
          * als offline und wird aus der Peer-Liste entfernt.
          */
-        Thread heartbeat = new Thread(() -> {
-            String heartbeatMsg = "HEARTBEAT|" + ownName + "|" + ownIP + "|" + ownPort;
+        if (ENABLE_BROADCAST_DISCOVERY) {
+            Thread heartbeat = new Thread(() -> {
+                String heartbeatMsg = "HEARTBEAT|" + ownName + "|" + ownIP + "|" + ownPort;
 
-            while (true) {
-                try {
-                    byte[] data = heartbeatMsg.getBytes(StandardCharsets.UTF_8);
-                    DatagramPacket packet = new DatagramPacket(
-                            data,
-                            data.length,
-                            InetAddress.getByName("255.255.255.255"),
-                            BROADCAST_PORT
-                    );
-                    socket.send(packet);
+                while (true) {
+                    try {
+                        byte[] data = heartbeatMsg.getBytes(StandardCharsets.UTF_8);
+                        DatagramPacket packet = new DatagramPacket(
+                                data,
+                                data.length,
+                                InetAddress.getByName("255.255.255.255"),
+                                BROADCAST_PORT
+                        );
+                        socket.send(packet);
 
                     /*
                      * Thread.sleep pausiert diesen Thread für die angegebene Zeit.
                      * Das Hauptprogramm und andere Threads laufen währenddessen weiter.
                      */
-                    Thread.sleep(HEARTBEAT_INTERVAL_MS);
+                        Thread.sleep(HEARTBEAT_INTERVAL_MS);
 
-                } catch (InterruptedException e) {
-                    // Wenn der Thread unterbrochen wurde, beenden wir die Schleife.
-                    break;
-                } catch (Exception e) {
-                    e.printStackTrace();
+                    } catch (InterruptedException e) {
+                        // Wenn der Thread unterbrochen wurde, beenden wir die Schleife.
+                        break;
+                    } catch (Exception e) {
+                        e.printStackTrace();
+                    }
                 }
-            }
-        });
-        heartbeat.setDaemon(true);
-        heartbeat.start();
+            });
+            heartbeat.setDaemon(true);
+            heartbeat.start();
+        }
 
         /*
          * Cleanup-Thread.
@@ -407,12 +430,13 @@ public class UdpNode {
          * oder das Netzwerk trennt: Er kann kein BYE mehr schicken,
          * aber sein Ausbleiben wird trotzdem erkannt.
          */
-        Thread cleanup = new Thread(() -> {
-            while (true) {
-                try {
-                    Thread.sleep(5000);
+        if (ENABLE_BROADCAST_DISCOVERY) {
+            Thread cleanup = new Thread(() -> {
+                while (true) {
+                    try {
+                        Thread.sleep(5000);
 
-                    long now = System.currentTimeMillis();
+                        long now = System.currentTimeMillis();
 
                     /*
                      * removeIf durchläuft alle Einträge in lastSeen.
@@ -423,26 +447,27 @@ public class UdpNode {
                      * now - e.getValue() ergibt, wie viele Millisekunden
                      * seit dem letzten Lebenszeichen vergangen sind.
                      */
-                    lastSeen.entrySet().removeIf(entry -> {
-                        if (now - entry.getValue() > PEER_TIMEOUT_MS) {
-                            peers.remove(entry.getKey());
-                            System.out.println(
-                                    "\n[Timeout] Peer offline (kein Heartbeat): "
-                                            + entry.getKey()
-                            );
-                            System.out.print("> ");
-                            return true; // true = Eintrag wird entfernt
-                        }
-                        return false; // false = Eintrag bleibt
-                    });
+                        lastSeen.entrySet().removeIf(entry -> {
+                            if (now - entry.getValue() > PEER_TIMEOUT_MS) {
+                                peers.remove(entry.getKey());
+                                System.out.println(
+                                        "\n[Timeout] Peer offline (kein Heartbeat): "
+                                                + entry.getKey()
+                                );
+                                System.out.print("> ");
+                                return true; // true = Eintrag wird entfernt
+                            }
+                            return false; // false = Eintrag bleibt
+                        });
 
-                } catch (InterruptedException e) {
-                    break;
+                    } catch (InterruptedException e) {
+                        break;
+                    }
                 }
-            }
-        });
-        cleanup.setDaemon(true);
-        cleanup.start();
+            });
+            cleanup.setDaemon(true);
+            cleanup.start();
+        }
 
         /*
          * Scanner liest Benutzereingaben aus der Konsole.
@@ -503,14 +528,20 @@ public class UdpNode {
                  */
                 try {
                     String byeMsg = "BYE|" + ownName + "|" + ownIP + "|" + ownPort;
-                    byte[] byeData = byeMsg.getBytes(StandardCharsets.UTF_8);
-                    DatagramPacket byePacket = new DatagramPacket(
-                            byeData,
-                            byeData.length,
-                            InetAddress.getByName("255.255.255.255"),
-                            BROADCAST_PORT
-                    );
-                    socket.send(byePacket);
+                    if (ENABLE_BROADCAST_DISCOVERY) {
+                        byte[] byeData = byeMsg.getBytes(StandardCharsets.UTF_8);
+                        DatagramPacket byePacket = new DatagramPacket(
+                                byeData,
+                                byeData.length,
+                                InetAddress.getByName("255.255.255.255"),
+                                BROADCAST_PORT
+                        );
+                        socket.send(byePacket);
+                    } else {
+                        for (Peer peer : peers.values()) {
+                            sendRaw(socket, peer, byeMsg);
+                        }
+                    }
                 } catch (Exception ignored) {}
 
                 socket.close();
@@ -560,12 +591,6 @@ public class UdpNode {
                  */
                 Peer targetPeer = peers.get(targetName);
 
-                if (targetPeer == null) {
-                    System.out.println("Unbekannter Teilnehmer: " + targetName);
-                    System.out.println("Tipp: Tippe 'peers' um die bekannten Teilnehmer zu sehen.");
-                    continue;
-                }
-
                 /*
                  * Baut die Protokollnachricht im CHAT-Format.
                  *
@@ -576,31 +601,27 @@ public class UdpNode {
                  * CHAT|xyz123|5|alice|bob|Hallo Bob
                  */
                 String msgId = UUID.randomUUID().toString();
-                int ttl = 5;
+                int ttl = DEFAULT_CHAT_TTL;
 
                 String protocolMessage = "CHAT|" + msgId + "|" + ttl + "|" + ownName + "|" + targetName + "|" + chatText;
+                seenMessages.add(msgId);
 
                 /*
                  * Wandelt die Protokollnachricht in Bytes um.
                  * UDP verschickt Bytes, keine Java-Strings.
                  */
-                byte[] data = protocolMessage.getBytes(StandardCharsets.UTF_8);
-
-                /*
-                 * Baut das UDP-Paket zum direkten Senden an den Zielknoten (Unicast).
-                 *
-                 * Unicast bedeutet: Das Paket geht gezielt an eine bestimmte IP
-                 * und einen bestimmten Port — nicht an alle wie beim Broadcast.
-                 */
-                DatagramPacket packet = new DatagramPacket(
-                        data,
-                        data.length,
-                        targetPeer.address,
-                        targetPeer.port
-                );
-
-                socket.send(packet);
-                System.out.println("Gesendet an " + targetName + ": " + chatText);
+                if (targetPeer != null) {
+                    sendRaw(socket, targetPeer, protocolMessage);
+                    System.out.println("Direkt gesendet an " + targetName + ": " + chatText);
+                } else {
+                    int sentCount = floodToNeighbors(socket, peers, protocolMessage, null);
+                    if (sentCount == 0) {
+                        System.out.println("Keine direkten Nachbarn bekannt. Nachricht konnte nicht gesendet werden.");
+                    } else {
+                        System.out.println("Ziel " + targetName + " ist nicht direkt bekannt. Nachricht an "
+                                + sentCount + " Nachbar(n) geflutet.");
+                    }
+                }
                 continue;
             }
 
@@ -814,42 +835,17 @@ public class UdpNode {
 
             if (targetPeer != null) {
                 String forwardedMessage = "CHAT|" + msgId + "|" + newTtl + "|" + sender + "|" + receiver + "|" + content;
-                byte[] data = forwardedMessage.getBytes(StandardCharsets.UTF_8);
-
-                DatagramPacket forwardPacket = new DatagramPacket(
-                        data,
-                        data.length,
-                        targetPeer.address,
-                        targetPeer.port
-                );
-
-                socket.send(forwardPacket);
-
+                sendRaw(socket, targetPeer, forwardedMessage);
                 System.out.println("\n[Forward] Nachricht für " + receiver + " direkt weitergeleitet. TTL: " + newTtl);
                 return;
             }
 
             // 6. Wenn Ziel nicht direkt bekannt ist: Flooding an bekannte Peers
             String forwardedMessage = "CHAT|" + msgId + "|" + newTtl + "|" + sender + "|" + receiver + "|" + content;
-            byte[] data = forwardedMessage.getBytes(StandardCharsets.UTF_8);
+            int sentCount = floodToNeighbors(socket, peers, forwardedMessage, packet);
 
-            for (Peer peer : peers.values()) {
-                // Nicht an den ursprünglichen Sendernamen zurücksenden
-                if (peer.name.equals(sender)) {
-                    continue;
-                }
-
-                DatagramPacket forwardPacket = new DatagramPacket(
-                        data,
-                        data.length,
-                        peer.address,
-                        peer.port
-                );
-
-                socket.send(forwardPacket);
-            }
-
-            System.out.println("\n[Forward] Ziel " + receiver + " nicht direkt bekannt. Nachricht geflutet. TTL: " + newTtl);
+            System.out.println("\n[Forward] Ziel " + receiver + " nicht direkt bekannt. Nachricht an "
+                    + sentCount + " Nachbar(n) geflutet. TTL: " + newTtl);
             return;
         }
 
@@ -861,6 +857,57 @@ public class UdpNode {
                 + packet.getAddress().getHostAddress()
                 + ":" + packet.getPort()
                 + " -> " + message);
+    }
+
+    private static Peer parsePeer(String raw) throws Exception {
+        String[] nameAndEndpoint = raw.split("@", 2);
+        if (nameAndEndpoint.length != 2) {
+            throw new IllegalArgumentException("Ungueltiger Nachbar: " + raw
+                    + " (erwartet: name@ip:port)");
+        }
+
+        String[] ipAndPort = nameAndEndpoint[1].split(":", 2);
+        if (ipAndPort.length != 2) {
+            throw new IllegalArgumentException("Ungueltiger Nachbar: " + raw
+                    + " (erwartet: name@ip:port)");
+        }
+
+        return new Peer(nameAndEndpoint[0], ipAndPort[0], Integer.parseInt(ipAndPort[1]));
+    }
+
+    private static void sendRaw(DatagramSocket socket, Peer peer, String message) throws Exception {
+        byte[] data = message.getBytes(StandardCharsets.UTF_8);
+        DatagramPacket packet = new DatagramPacket(
+                data,
+                data.length,
+                peer.address,
+                peer.port
+        );
+        socket.send(packet);
+    }
+
+    private static int floodToNeighbors(
+            DatagramSocket socket,
+            Map<String, Peer> peers,
+            String message,
+            DatagramPacket incomingPacket
+    ) throws Exception {
+        int sentCount = 0;
+
+        for (Peer peer : peers.values()) {
+            if (incomingPacket != null && isSameEndpoint(peer, incomingPacket)) {
+                continue;
+            }
+
+            sendRaw(socket, peer, message);
+            sentCount++;
+        }
+
+        return sentCount;
+    }
+
+    private static boolean isSameEndpoint(Peer peer, DatagramPacket packet) {
+        return peer.address.equals(packet.getAddress()) && peer.port == packet.getPort();
     }
 
     /*
